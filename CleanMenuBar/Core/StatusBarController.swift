@@ -33,9 +33,9 @@ final class StatusBarController {
     private let logger = Logger(subsystem: "com.monobit.CleanMenuBar", category: "StatusBar")
     private let preferences: Preferences
 
-    private let toggleItem: NSStatusItem
-    private let pusherItem: NSStatusItem
-    private let alwaysHiddenPusherItem: NSStatusItem
+    private var toggleItem: NSStatusItem
+    private var pusherItem: NSStatusItem
+    private var alwaysHiddenPusherItem: NSStatusItem
 
     private var autoCollapseTimer: Timer?
     /// Not `lazy`: a lazy property initialises on first read, which here is
@@ -59,7 +59,10 @@ final class StatusBarController {
             return CGFloat(value)
         }
         let narrowest = NSScreen.screens.map(\.frame.width).min() ?? 1512
-        return (narrowest / 2) - 20
+        // Clamped low because `length` has sentinels: -1 is variableLength and -2
+        // is squareLength, so a narrow enough display would turn the shove into
+        // "size yourself normally" and silently stop hiding anything.
+        return max(120, (narrowest / 2) - 20)
     }
 
     init(preferences: Preferences = .shared) {
@@ -78,11 +81,16 @@ final class StatusBarController {
 
         configureButtons()
         restoreRemovedItems()
+        // Swift does not call property observers for assignments made inside the
+        // declaring type's initialiser, so `state = .collapsed` here does NOT run
+        // applyState(). Leaving it to didSet left the app holding .collapsed over
+        // a bar that was still expanded: the first click then "un-collapsed" an
+        // already-expanded bar and appeared to do nothing, and auto-collapse never
+        // fired because set(.collapsed) was a no-op. Apply it explicitly instead.
         if preferences.restoreLastState, preferences.lastStateCollapsed {
-            state = .collapsed   // triggers applyState via didSet
-        } else {
-            applyState()
+            state = .collapsed
         }
+        applyState()
         installHoverMonitorIfEnabled()
 
         NotificationCenter.default.addObserver(
@@ -152,25 +160,40 @@ final class StatusBarController {
         return image
     }
 
-    private func configureButtons() {
+    private func configureToggleButton() {
         if let b = toggleItem.button {
             b.target = self
             b.action = #selector(toggleClicked)
             b.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
+    }
+
+    private func configureButtons() {
+        configureToggleButton()
         // A separator is the obvious thing to click when you want to configure
         // the app, so either button opens the menu — no hunting for right-click.
         // ⌘-dragging is unaffected: macOS handles that before the action fires,
         // so the item stays positionable.
+        configureSeparatorButtons()
+        updateAppearance()
+    }
+
+    private func configureSeparatorButtons() {
         for item in [pusherItem, alwaysHiddenPusherItem] {
             item.button?.target = self
             item.button?.action = #selector(separatorClicked)
             item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
-        updateAppearance()
     }
 
     private func updateAppearance() {
+        // The arrow is the only way back from a collapsed bar, so re-assert it on
+        // every pass, the way the pusher below already is. restoreRemovedItems()
+        // only runs at launch, which left a ⌘-drag off the bar — the very gesture
+        // this app asks people to perform — removing the arrow for the rest of the
+        // session, with no Dock icon and no window to reach the app by.
+        toggleItem.isVisible = true
+
         toggleItem.button?.image = Self.symbol(
             state == .collapsed ? "chevron.left" : "chevron.right",
             state == .collapsed
@@ -204,19 +227,91 @@ final class StatusBarController {
         item.length > 100
     }
 
+    /// Where the arrow sits relative to the pusher, in screen coordinates.
+    ///
+    /// The whole technique depends on this order:
+    ///
+    ///     [ always-hidden ] [ ahPusher ] [ hidden ] [ pusher ] [ arrow ]
+    ///
+    /// Inflating the pusher shoves everything to its **left** out of the bar. If
+    /// the arrow is to its left, the shove takes the arrow with it — the app's
+    /// only control disappears, and with no Dock icon and no window there is
+    /// nothing left to click. Creation order does not guarantee the layout:
+    /// macOS restores each item's place from its `autosaveName`, and a ⌘-drag —
+    /// the gesture this app asks people to perform — reorders them for good.
+    private var arrowIsRightOfPusher: Bool {
+        guard let arrowX = toggleItem.button?.window?.frame.minX,
+              let pusherX = pusherItem.button?.window?.frame.minX else { return true }
+        return arrowX > pusherX
+    }
+
+    /// Counts rebuilds so each new pusher gets an `autosaveName` macOS holds no
+    /// saved place for. Reusing the old name would restore the very position
+    /// being escaped.
+    private var pusherRebuildCount = 0
+
+    /// Put the pushers back to the arrow's left by replacing them with fresh
+    /// status items under unused autosave names.
+    ///
+    /// There is no public API to reorder status items, and the saved order is
+    /// not in this app's defaults — macOS keeps it per item, keyed by autosave
+    /// name, and hands it back whenever an item with that name appears. A name
+    /// it has never seen gets the default placement instead.
+    ///
+    /// That default is the *leftmost* slot this app holds, not the rightmost —
+    /// measured, after rebuilding the arrow instead and watching it move from
+    /// x=1117 to x=964, further left than where it started. The bar fills
+    /// right-to-left, so the item created last sits furthest left. Hence the
+    /// pushers are the ones to rebuild: recreated in this order they land left
+    /// of the arrow, and the always-hidden pusher lands left of the normal one,
+    /// which is the layout the shove needs.
+    private func restoreItemOrder() {
+        guard !arrowIsRightOfPusher else { return }
+        pusherRebuildCount += 1
+        let bar = NSStatusBar.system
+        let wasAlwaysHiddenVisible = alwaysHiddenPusherItem.isVisible
+
+        bar.removeStatusItem(pusherItem)
+        bar.removeStatusItem(alwaysHiddenPusherItem)
+        pusherItem = bar.statusItem(withLength: NSStatusItem.variableLength)
+        alwaysHiddenPusherItem = bar.statusItem(withLength: NSStatusItem.variableLength)
+        pusherItem.autosaveName = "CleanMenuBar.pusher_v27.r\(pusherRebuildCount)"
+        alwaysHiddenPusherItem.autosaveName =
+            "CleanMenuBar.alwaysHiddenPusher_v27.r\(pusherRebuildCount)"
+        pusherItem.isVisible = true
+        alwaysHiddenPusherItem.isVisible = wasAlwaysHiddenVisible
+        configureSeparatorButtons()
+        logger.notice("arrow was left of the pusher; rebuilt the pushers (round \(self.pusherRebuildCount))")
+    }
+
     // MARK: - State
 
     private func applyState() {
+        // Both of these only matter when something is about to be inflated, and
+        // both have to happen before the lengths are set.
+        if state != .allRevealed { restoreItemOrder() }
+
         let length = shoveLength
         let alwaysHiddenEnabled = preferences.alwaysHiddenSectionEnabled
+        // Last line of defence. Collapsing while the arrow sits left of the
+        // pusher shoves the arrow off the bar along with everything else, and an
+        // accessory app with no Dock icon and no window is then unreachable —
+        // the only way out is Activity Monitor. Staying expanded is a visible
+        // failure; this would be a silent, unrecoverable one.
+        let safeToShove = arrowIsRightOfPusher
+        if !safeToShove {
+            logger.error("refusing to collapse: arrow is still left of the pusher")
+        }
 
         switch state {
         case .collapsed:
-            pusherItem.length = length
-            alwaysHiddenPusherItem.length = alwaysHiddenEnabled ? length : NSStatusItem.variableLength
+            pusherItem.length = safeToShove ? length : NSStatusItem.variableLength
+            alwaysHiddenPusherItem.length =
+                (alwaysHiddenEnabled && safeToShove) ? length : NSStatusItem.variableLength
         case .expanded:
             pusherItem.length = NSStatusItem.variableLength
-            alwaysHiddenPusherItem.length = alwaysHiddenEnabled ? length : NSStatusItem.variableLength
+            alwaysHiddenPusherItem.length =
+                (alwaysHiddenEnabled && safeToShove) ? length : NSStatusItem.variableLength
         case .allRevealed:
             pusherItem.length = NSStatusItem.variableLength
             alwaysHiddenPusherItem.length = NSStatusItem.variableLength
@@ -418,11 +513,19 @@ final class StatusBarController {
     /// settings — real item lengths and visibility, not stored preference values.
     func diagnostics() -> String {
         func describe(_ name: String, _ item: NSStatusItem) -> String {
-            String(format: "%@(len=%.0f visible=%@ hasImage=%@)", name, item.length,
-                   item.isVisible ? "Y" : "N", item.button?.image == nil ? "N" : "Y")
+            // Window geometry, not just the item's own idea of itself: an item can
+            // report visible with an image and still be painted over by a sibling.
+            let window = item.button?.window
+            let frame = window?.frame ?? .zero
+            return String(format: "%@(len=%.0f visible=%@ hasImage=%@ x=%.0f w=%.0f lvl=%ld mouse=%@)",
+                          name, item.length, item.isVisible ? "Y" : "N",
+                          item.button?.image == nil ? "N" : "Y", frame.minX, frame.width,
+                          window?.level.rawValue ?? 0,
+                          (window?.ignoresMouseEvents ?? false) ? "ignored" : "taken")
         }
         return [
             "state=\(state)",
+            "arrowRightOfPusher=\(arrowIsRightOfPusher)",
             "shoveLength=\(Int(shoveLength))",
             describe("toggle", toggleItem),
             describe("pusher", pusherItem),
